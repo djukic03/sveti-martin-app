@@ -86,7 +86,8 @@ const guestOptions = [
 
 const allergyOptions = ["nuts", "lactose", "shellfish", "gluten", "other"];
 const palette = ["#5f8748", "#81a665", "#2f80a8", "#c56b48", "#a98859"];
-const storageKey = "martin-demo-state-v3";
+const storageKey = "martin-demo-state-v4";
+const guestProfileKey = "martin-local-guest-profile-v1";
 const defaultGuestProfile = {
   id: "MARTIN-GUEST-OPTIONAL",
   name: "",
@@ -97,15 +98,33 @@ const defaultGuestProfile = {
   profileCompleted: false,
 };
 
+function generateId() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return "id-" + Math.random().toString(36).substring(2, 15) + "-" + Date.now().toString(36);
+}
+
 function App() {
   const [demoState, setDemoState] = useSharedDemoState();
+  const [guestProfile, setGuestProfile] = useLocalGuestProfile();
   const [activeScreen, setActiveScreen] = useState("onboard");
   const [route, setRoute] = useState(getCurrentRoute);
+  const [serverInfo, setServerInfo] = useState(null);
 
   useEffect(() => {
     const handlePopState = () => setRoute(getCurrentRoute());
     window.addEventListener("popstate", handlePopState);
     return () => window.removeEventListener("popstate", handlePopState);
+  }, []);
+
+  useEffect(() => {
+    fetch("/api/server-info")
+      .then((res) => (res.ok ? res.json() : Promise.reject("Not ok")))
+      .then((data) => setServerInfo(data))
+      .catch(() => {
+        // Fallback if running purely on client
+      });
   }, []);
 
   const navigate = (nextRoute) => {
@@ -115,26 +134,26 @@ function App() {
   };
 
   const scanGuest = () => {
-    const scanId = crypto.randomUUID();
+    const scanId = generateId();
+    const guest = guestForCheckIn(guestProfile, scanId);
+    const checkIn = {
+      id: scanId,
+      name: guest.name,
+      diet: guest.diet,
+      allergies: guest.allergies,
+      room: guest.room,
+      checkedAt: Date.now(),
+    };
+
+    setGuestProfile((current) => ({ ...current, mealStreak: current.mealStreak + 1 }));
     setDemoState((current) => {
-      const guest = guestForCheckIn(current.guestProfile, scanId);
       return {
         ...current,
-        guestProfile: { ...current.guestProfile, mealStreak: current.guestProfile.mealStreak + 1 },
-        checkIns: [
-          ...current.checkIns,
-          {
-            id: scanId,
-            name: guest.name,
-            diet: guest.diet,
-            allergies: guest.allergies,
-            room: guest.room,
-            checkedAt: Date.now(),
-          },
-        ],
+        checkIns: [...current.checkIns, checkIn],
         lastScanId: scanId,
       };
     });
+    syncWithServer("/api/scan", { checkIn, lastScanId: scanId }).catch(() => {});
     setActiveScreen("qr");
   };
 
@@ -142,41 +161,37 @@ function App() {
     const cleanedName = profile.name.trim();
     const cleanedRoom = profile.room.trim();
     const hasProfileData = Boolean(cleanedName || cleanedRoom || profile.diet !== "none" || profile.allergies.length);
-    setDemoState((current) => ({
+    setGuestProfile((current) => ({
       ...current,
-      guestProfile: {
-        ...current.guestProfile,
-        ...profile,
-        name: cleanedName,
-        room: cleanedRoom,
-        diet: profile.diet || "none",
-        allergies: profile.allergies ?? [],
-        profileCompleted: hasProfileData,
-        id: hasProfileData
-          ? `MARTIN-${cleanedRoom || "NO-ROOM"}-${(cleanedName || "GUEST").toUpperCase().replace(/\s+/g, "-")}`
-          : "MARTIN-GUEST-OPTIONAL",
-      },
+      ...profile,
+      name: cleanedName,
+      room: cleanedRoom,
+      diet: profile.diet || "none",
+      allergies: profile.allergies ?? [],
+      profileCompleted: hasProfileData,
+      id: hasProfileData
+        ? `MARTIN-${cleanedRoom || "NO-ROOM"}-${(cleanedName || "GUEST").toUpperCase().replace(/\s+/g, "-")}`
+        : "MARTIN-GUEST-OPTIONAL",
     }));
     setActiveScreen("home");
   };
 
   const reserveSpecial = (slot) => {
+    const order = {
+      id: generateId(),
+      name: guestProfile.profileCompleted && guestProfile.name ? guestProfile.name : "Guest without preferences",
+      dish: guestProfile.diet === "vegan" ? "Medimurje vegan plate" : "Chef's herb salmon",
+      slot,
+      flag: guestProfile.diet === "none" ? "standard" : guestProfile.diet,
+    };
+
     setDemoState((current) => {
-      const guest = current.guestProfile;
       return {
         ...current,
-        preorders: [
-          ...current.preorders,
-          {
-            id: crypto.randomUUID(),
-            name: guest.profileCompleted && guest.name ? guest.name : "Guest without preferences",
-            dish: guest.diet === "vegan" ? "Medimurje vegan plate" : "Chef's herb salmon",
-            slot,
-            flag: guest.diet === "none" ? "standard" : guest.diet,
-          },
-        ],
+        preorders: [...current.preorders, order],
       };
     });
+    syncWithServer("/api/preorder", { order }).catch(() => {});
     setActiveScreen("special");
   };
 
@@ -187,7 +202,7 @@ function App() {
       <GuestFront
         activeScreen={activeScreen}
         setActiveScreen={setActiveScreen}
-        guestProfile={demoState.guestProfile}
+        guestProfile={guestProfile}
         saveProfile={saveProfile}
         scanGuest={scanGuest}
         lastScanId={demoState.lastScanId}
@@ -211,48 +226,97 @@ function App() {
   }
 
   return (
-    <RoleGateway navigate={navigate} />
+    <RoleGateway navigate={navigate} serverInfo={serverInfo} />
   );
 }
 
-function RoleGateway({ navigate }) {
+function RoleGateway({ navigate, serverInfo }) {
+  const localGuestUrl = typeof window !== "undefined" ? window.location.origin + "/guest" : "/guest";
+  const guestUrl = serverInfo?.guestUrl || localGuestUrl;
+  const showNetworkIp = serverInfo?.ip && serverInfo.ip !== "127.0.0.1";
+
   return (
     <main className="min-h-screen bg-[radial-gradient(circle_at_top_left,#e6eee0_0,#f7f5ef_38%,#eef3f5_100%)] px-5 py-8 text-ink">
-      <div className="mx-auto flex min-h-[calc(100vh-4rem)] max-w-5xl flex-col justify-center">
-        <div className="mb-8">
+      <div className="mx-auto flex min-h-[calc(100vh-4rem)] max-w-6xl flex-col justify-center">
+        <div className="mb-8 border-b border-sage-200 pb-6">
           <p className="text-sm font-bold uppercase tracking-[0.18em] text-sage-700">Terme Sveti Martin</p>
           <h1 className="mt-2 text-4xl font-semibold tracking-normal text-ink md:text-5xl">Martin</h1>
           <p className="mt-3 max-w-2xl text-lg text-sage-800">
             Smart Restaurant Companion prototype with separate guest and kitchen fronts.
           </p>
         </div>
-        <div className="grid gap-4 md:grid-cols-2">
-          <button
-            className="group rounded-lg border border-sage-200 bg-white p-6 text-left shadow-soft transition hover:-translate-y-0.5 hover:border-sage-400"
-            onClick={() => navigate("guest")}
-          >
-            <div className="mb-5 flex h-12 w-12 items-center justify-center rounded-lg bg-sage-100 text-sage-700">
-              <QrCode />
+
+        <div className="grid gap-8 md:grid-cols-[1fr_1.2fr]">
+          {/* QR Code Presentation Box */}
+          <div className="rounded-xl border border-sage-200 bg-white p-6 shadow-soft flex flex-col justify-between">
+            <div>
+              <span className="inline-block rounded bg-sage-100 px-2.5 py-1 text-xs font-bold uppercase tracking-wider text-sage-800">
+                Presentation Mode
+              </span>
+              <h2 className="mt-3 text-xl font-bold text-ink">Connect Mobile Devices</h2>
+              <p className="mt-2 text-sm text-sage-700">
+                Scan this QR code with your phone to access the guest onboarding app and simulate scans.
+              </p>
             </div>
-            <h2 className="text-2xl font-semibold text-ink">Guest mobile front</h2>
-            <p className="mt-2 text-sage-700">Onboarding, daily menu, special reservation and personal QR check-in.</p>
-            <span className="mt-5 inline-flex items-center gap-2 font-semibold text-sage-800">
-              Open guest app <ScanLine size={18} className="transition group-hover:translate-x-1" />
-            </span>
-          </button>
-          <button
-            className="group rounded-lg border border-mineral-200 bg-white p-6 text-left shadow-soft transition hover:-translate-y-0.5 hover:border-mineral-400"
-            onClick={() => navigate("kitchen")}
-          >
-            <div className="mb-5 flex h-12 w-12 items-center justify-center rounded-lg bg-mineral-100 text-mineral-500">
-              <BarChart3 />
+
+            <div className="my-6 flex flex-col items-center justify-center rounded-lg border border-dashed border-sage-300 bg-sage-50/50 p-4">
+              <QRCodeSVG value={guestUrl} size={180} level="M" includeMargin />
+              <p className="mt-3 font-mono text-xs text-sage-800 break-all select-all font-semibold text-center">
+                {guestUrl}
+              </p>
+              {showNetworkIp ? (
+                <p className="mt-2 text-[11px] font-medium text-sage-600 text-center">
+                  Make sure your phone is connected to the same local WiFi network.
+                </p>
+              ) : (
+                <p className="mt-2 text-[11px] font-medium text-clay text-center">
+                  Run server with "npm run serve" to auto-detect LAN address.
+                </p>
+              )}
             </div>
-            <h2 className="text-2xl font-semibold text-ink">Kitchen dashboard front</h2>
-            <p className="mt-2 text-sage-700">Live headcount, dietary charts, prep wave recommendations and ESG impact.</p>
-            <span className="mt-5 inline-flex items-center gap-2 font-semibold text-sage-800">
-              Open dashboard <Activity size={18} className="transition group-hover:translate-x-1" />
-            </span>
-          </button>
+
+            <div className="rounded-lg bg-mineral-50 p-4 text-xs text-sage-700 space-y-1">
+              <p className="font-semibold text-sage-800">How to demo:</p>
+              <p>1. Present this page and invite the audience to scan the QR code.</p>
+              <p>2. Open the <strong>Kitchen Dashboard</strong> in a separate tab or screen.</p>
+              <p>3. Let guests submit preferences and scan. Watch the dashboard update live!</p>
+            </div>
+          </div>
+
+          {/* Navigation Options */}
+          <div className="flex flex-col justify-center gap-4">
+            <button
+              className="group rounded-lg border border-sage-200 bg-white p-6 text-left shadow-soft transition hover:-translate-y-0.5 hover:border-sage-400"
+              onClick={() => navigate("guest")}
+            >
+              <div className="mb-5 flex h-12 w-12 items-center justify-center rounded-lg bg-sage-100 text-sage-700">
+                <QrCode />
+              </div>
+              <h2 className="text-2xl font-semibold text-ink">Guest mobile front</h2>
+              <p className="mt-2 text-sage-700">
+                Open the guest companion app on this device to preview onboarding, pre-ordering, and check-in setup.
+              </p>
+              <span className="mt-5 inline-flex items-center gap-2 font-semibold text-sage-800">
+                Open guest app <ScanLine size={18} className="transition group-hover:translate-x-1" />
+              </span>
+            </button>
+
+            <button
+              className="group rounded-lg border border-mineral-200 bg-white p-6 text-left shadow-soft transition hover:-translate-y-0.5 hover:border-mineral-400"
+              onClick={() => navigate("kitchen")}
+            >
+              <div className="mb-5 flex h-12 w-12 items-center justify-center rounded-lg bg-mineral-100 text-mineral-500">
+                <BarChart3 />
+              </div>
+              <h2 className="text-2xl font-semibold text-ink">Kitchen dashboard front</h2>
+              <p className="mt-2 text-sage-700">
+                Open the operational kitchen view tracking real-time guest numbers, dietary requests, and prep waves.
+              </p>
+              <span className="mt-5 inline-flex items-center gap-2 font-semibold text-sage-800">
+                Open dashboard <Activity size={18} className="transition group-hover:translate-x-1" />
+              </span>
+            </button>
+          </div>
         </div>
       </div>
     </main>
@@ -936,6 +1000,40 @@ function useSharedDemoState() {
   const [state, setState] = useState(readStoredDemoState);
 
   useEffect(() => {
+    let cancelled = false;
+
+    fetch("/api/state")
+      .then((response) => (response.ok ? response.json() : Promise.reject(new Error("No realtime API"))))
+      .then((serverState) => {
+        if (!cancelled) setState((current) => mergeRestaurantState(current, serverState));
+      })
+      .catch(() => {});
+
+    if (typeof EventSource === "undefined") {
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const events = new EventSource("/api/events");
+    events.onmessage = (event) => {
+      const serverState = parseServerState(event.data);
+      if (serverState) {
+        setState((current) => mergeRestaurantState(current, serverState));
+      }
+    };
+
+    events.onerror = () => {
+      events.close();
+    };
+
+    return () => {
+      cancelled = true;
+      events.close();
+    };
+  }, []);
+
+  useEffect(() => {
     const serialized = JSON.stringify(state);
     try {
       if (localStorage.getItem(storageKey) !== serialized) {
@@ -974,17 +1072,7 @@ function readStoredDemoState() {
 function parseStoredDemoState(serialized) {
   try {
     const parsed = JSON.parse(serialized);
-    return {
-      ...createInitialDemoState(),
-      ...parsed,
-      guestProfile: {
-        ...defaultGuestProfile,
-        ...(parsed.guestProfile ?? {}),
-      },
-      checkIns: Array.isArray(parsed.checkIns) ? parsed.checkIns : initialGuests,
-      preorders: Array.isArray(parsed.preorders) ? parsed.preorders : initialPreorders,
-      lastScanId: parsed.lastScanId ?? null,
-    };
+    return mergeRestaurantState(createInitialDemoState(), parsed);
   } catch {
     return null;
   }
@@ -992,11 +1080,62 @@ function parseStoredDemoState(serialized) {
 
 function createInitialDemoState() {
   return {
-    guestProfile: defaultGuestProfile,
     checkIns: initialGuests,
     preorders: initialPreorders,
     lastScanId: null,
   };
+}
+
+function useLocalGuestProfile() {
+  const [profile, setProfile] = useState(() => {
+    try {
+      const stored = localStorage.getItem(guestProfileKey);
+      return stored ? { ...defaultGuestProfile, ...JSON.parse(stored) } : defaultGuestProfile;
+    } catch {
+      return defaultGuestProfile;
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(guestProfileKey, JSON.stringify(profile));
+    } catch {
+      // Guest setup remains usable for this session if storage is blocked.
+    }
+  }, [profile]);
+
+  return [profile, setProfile];
+}
+
+function mergeRestaurantState(current, incoming) {
+  return {
+    ...current,
+    checkIns: Array.isArray(incoming.checkIns) ? incoming.checkIns : current.checkIns,
+    preorders: Array.isArray(incoming.preorders) ? incoming.preorders : current.preorders,
+    lastScanId: incoming.lastScanId ?? current.lastScanId ?? null,
+  };
+}
+
+function parseServerState(serialized) {
+  try {
+    return mergeRestaurantState(createInitialDemoState(), JSON.parse(serialized));
+  } catch {
+    return null;
+  }
+}
+
+async function syncWithServer(path, payload) {
+  const response = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+
+  if (!response.ok) {
+    throw new Error(`Server sync failed: ${response.status}`);
+  }
+
+  return response.json();
 }
 
 function guestForCheckIn(profile, scanId) {
